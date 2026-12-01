@@ -1,8 +1,8 @@
 # NOVA DRIFT — Salvage Run
 
-[![Bounty](https://img.shields.io/badge/bounty-best--arcade--game--20261201--2000-7c3aed)](https://make.fun/bounty/best-arcade-game-20261201-2000)
-[![Rank](https://img.shields.io/badge/rank-unranked-lightgrey)](https://make.fun/bounty/best-arcade-game-20261201-2000)
-[![Reward](https://img.shields.io/badge/reward-%24100-gold)](https://make.fun/bounty/best-arcade-game-20261201-2000)
+[![make.fun · best-arcade-game-20261201-2000](https://make.fun/badge/best-arcade-game-20261201-2000.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![rank](https://make.fun/badge/best-arcade-game-20261201-2000/Lethang03/arcade-game-makefun/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![reward](https://make.fun/badge/best-arcade-game-20261201-2000/Lethang03/arcade-game-makefun/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
 
 A neon arcade space shooter built for the
 [make.fun best arcade game bounty](https://make.fun/bounty/best-arcade-game-20261201-2000).
