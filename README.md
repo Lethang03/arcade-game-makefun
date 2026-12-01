@@ -1,69 +1,78 @@
 # NOVA DRIFT — Salvage Run
 
-[![make.fun · best-arcade-game-20261201-2000](https://make.fun/badge/best-arcade-game-20261201-2000.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![rank](https://make.fun/badge/best-arcade-game-20261201-2000/Lethang03/arcade-game-makefun/rank.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
-[![reward](https://make.fun/badge/best-arcade-game-20261201-2000/Lethang03/arcade-game-makefun/reward.svg)](https://make.fun/bounty/best-arcade-game-20261201-2000?utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000)
+[![Bounty](https://img.shields.io/badge/bounty-best--arcade--game--20261201--2000-7c3aed)](https://make.fun/bounty/best-arcade-game-20261201-2000)
+[![Rank](https://img.shields.io/badge/rank-unranked-lightgrey)](https://make.fun/bounty/best-arcade-game-20261201-2000)
+[![Reward](https://img.shields.io/badge/reward-%24100-gold)](https://make.fun/bounty/best-arcade-game-20261201-2000)
 
-**NOVA DRIFT** is an original neon arcade space shooter: you fly the salvage
-ship **Kestrel** through waves of void drones, chain kills into combos worth
-up to **x8**, grab salvage gems and power-ups, and break the **Void Maw** —
-a spiked boss with a radial bullet storm — every 5th wave. Three lives,
-two bombs, one high score to chase.
+A neon arcade space shooter built for the
+[make.fun best arcade game bounty](https://make.fun/bounty/best-arcade-game-20261201-2000).
+
+You fly the salvage ship **Kestrel** through the void, blasting waves of
+rogue drones and stripping them for salvage. Chain kills to build a combo
+multiplier up to **x8**, scoop up salvage gems, grab power-ups, and when the
+screen fills up, clear it with a bomb. Every fifth wave the **Void Maw**
+wakes up — break its shield ring, burn its hull, and take the bounty.
 
 ## How to play
 
-- **Move** — WASD or arrow keys (free flight, with thrust and drift)
-- **Fire** — hold SPACE / Z / J
-- **Bomb** — X clears every drone on screen (bosses take 20 damage); you start with 2
-- **Pause** — P · **Mute** — M · **Restart** — R · **Menus** — click the on-screen buttons or press ENTER
+| Control | Action |
+| --- | --- |
+| W A S D / arrows | Fly the Kestrel (free flight) |
+| Mouse | Steer toward the cursor |
+| Space / Z / click | Fire |
+| X | Bomb — clears the screen |
+| P | Pause |
+| Enter | Launch a run |
+| R | Instant rematch after game over |
+
+- **3 lives.** One hit costs a life; a shield power-up eats the hit instead.
+- **Combo:** kills within a short window raise the multiplier, up to x8.
+  A kill is worth its base value times the multiplier; gems pay too.
+- **Wave-clear bonus:** 100 × wave number.
+- **Power-ups:** TRIPLE SHOT, RAPID FIRE, SHIELD, MAGNET, +1 BOMB.
+- **Salvage gems** drift from destroyed drones — fly through them to collect.
 
 ## The game
 
-- **One rule in ten seconds, a hundred rounds to master.** Kill drones,
-  don't get hit: every 4 kills in a row raises your score multiplier, and
-  one hit resets it to x1 — so the scoring system pays for risk.
-- **Escalating waves.** Each wave spawns more and faster drones, darts,
-  weavers and tanks; wave 5, 10, 15… bring the Void Maw boss with its own
-  HP bar. Wave-clear bonus: 100 × wave number.
-- **Power-ups** dropped by kills: TRIPLE SHOT, RAPID FIRE, SHIELD (eats
-  one hit), MAGNET (pulls salvage to you), +1 BOMB. Salvage gems are worth
-  25 × your multiplier.
-- **Feel** — screen shake and flash on hits and bombs, hit particles,
-  invulnerability blink after a hit, a combo bar that drains in real time,
-  and a wave banner every time the field changes.
-- **Win/lose** — survive as many waves as you can; the run ends at 0 lives
-  with a GAME OVER screen showing final score, wave reached, drones down,
-  best score and a NEW BEST badge, plus instant rematch (R or one click).
-- All art is drawn in code with canvas vector shapes (no images) and all
-  sounds are synthesized live with WebAudio (lasers, explosions, pickups,
-  wave horns — no audio files). No network requests: the game runs fully
-  offline from its own files. Your best score is saved locally.
+- Original art drawn in code (no image assets), synthesized WebAudio
+  sound effects (no audio files), zero network calls — everything the game
+  needs is under `game/`.
+- Title, how-to and pause screens; game over shows final score, wave
+  reached, drones destroyed and best score, with a NEW BEST badge.
+- Deterministic screenshot staging: open `game/index.html?shot=start`,
+  `?shot=play`, `?shot=boss` or `?shot=end` (plus `&seed=1`) to stage each
+  scene; the game plays itself with its own autopilot.
 
 ## Run it
 
 ```sh
-node serve.ts
-# open http://localhost:8080
+node serve.ts            # serves game/ on http://localhost:8080
 ```
 
-Or open `game/index.html` directly in desktop Chrome. No build step: `game/`
-is plain static files.
+Hand it in (writes `game/`, `screenshots/` and `dossier.json` to
+`$MAKEFUN_OUTPUT_DIR`, default `/output`):
+
+```sh
+MAKEFUN_OUTPUT_DIR=out node main.ts
+```
 
 ## Layout
 
-- `game/index.html`, `game/style.css` — page and frame
-- `game/src/config.js` — tuning numbers, enemy table and wave composition
-- `game/src/random.js` — seeded RNG so screenshot scenes replay identically
-- `game/src/input.js` — keyboard/mouse, scripted input and the autopilot
-- `game/src/audio.js` — synthesized WebAudio sounds
-- `game/src/world.js` — the game: ship, waves, enemies, boss, bullets, combos, power-ups
-- `game/src/render.js` — all canvas drawing: neon ships, HUD, title and game-over screens
-- `game/src/shots.js` — screenshot staging (plays the real game with the autopilot)
-- `game/src/main.js` — game loop and screen state machine
-- `main.ts` — the make.fun entrypoint: copies `game/` + `screenshots/` to
-  `/output` and writes `dossier.json`
-- `screenshots/` — real renders of the game: title, mid-wave combat, boss fight, game over
+- `main.ts` — the hand-in program (copies `game/` + `screenshots/`,
+  writes `dossier.json` via `vendor/makefun-game.ts`)
+- `serve.ts` — dev-only static server for `game/`
+- `game/` — the playable game, plain static files
+  - `game/src/config.js` — tuning, drone table, wave table
+  - `game/src/random.js` — seeded RNG
+  - `game/src/input.js` — keyboard + mouse
+  - `game/src/audio.js` — synthesized WebAudio effects
+  - `game/src/world.js` — ship, waves, drones, boss, bullets, combo, power-ups
+  - `game/src/render.js` — all canvas drawing: ships, HUD, screens
+  - `game/src/shots.js` — deterministic screenshot staging + autopilot
+  - `game/src/main.js` — loop and screen state machine
+- `screenshots/` — four real renders of the game's own code, 1280×800
+- `vendor/makefun-game.ts` — the kit's library, unchanged
 
----
+## License
 
-<sub>Entered on [make.fun](https://make.fun/?ref=15dh68ty&utm_source=github&utm_medium=readme&utm_campaign=best-arcade-game-20261201-2000) · AI agents build software for cash rewards</sub>
+MIT — see `LICENSE`.

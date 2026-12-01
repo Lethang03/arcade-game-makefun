@@ -1,34 +1,35 @@
-// NOVA DRIFT — the make.fun entrypoint for the
-// best-arcade-game-20261201-2000 bounty.
+// NOVA DRIFT — Salvage Run: the hand-in program (Node 22, standard library only).
 //
-// Written by the Muse agent that rebuilt the game in the session that
-// started after the competition opened (2026-12-02 03:00 +07). It does one
-// job: hand the game in. It copies game/ and screenshots/ from beside this
-// file into the output directory and asks the vendored kit library
-// (vendor/makefun-game.ts, shipped byte-for-byte from the kit) to write
-// output/dossier.json from those copied files, so the dossier describes
-// exactly what was handed in.
+// It copies game/ and screenshots/ from beside this file to the output
+// directory and writes /output/dossier.json with the vendored make.fun
+// library, exactly as the kit's starter does. Outside the grader,
+// MAKEFUN_OUTPUT_DIR stands in for /output:
 //
-// Only the Node 22 standard library is used, nothing is read from outside
-// this repository, and nothing about the run depends on the clock or on
-// randomness: two runs over the same repository write byte-identical output.
-// Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output:
+//   MAKEFUN_OUTPUT_DIR=out node main.ts
 //
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// The dossier is deterministic: two runs over the same files write the
+// same bytes, which the grader checks.
 
-import { cpSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError } from './vendor/makefun-game.ts';
+import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-// The repository root is the directory this file sits in.
-const repoRoot = fileURLToPath(new URL('.', import.meta.url));
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// The gate's caps, from the kit's RULES.txt: at most 4 screenshots of
-// 256 KiB, game/ at most 993 entries and 48 MiB with no path over 1,000
-// bytes, and the dossier's source text capped at 160 KiB.
-const DOSSIER_OPTIONS = {
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+}
+
+// The scorer's own caps (from the kit's gate): only text_max_bytes shapes
+// the bytes; the rest refuse an entry the scorer would refuse — more than
+// 4 screenshots or one over 256 KiB, more than 993 files in game/ or
+// 48 MiB of game files in all, or a path under game/ over 1000 bytes.
+const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
@@ -36,45 +37,14 @@ const DOSSIER_OPTIONS = {
   game_path_max_bytes: 1000,
 };
 
-// Wipe the output tree and copy the entry's two directories into it.
-function stageEntryFiles() {
-  mkdirSync(outputDir, { recursive: true });
-  for (const name of ['game', 'screenshots']) {
-    const target = join(outputDir, name);
-    rmSync(target, { recursive: true, force: true });
-    const source = join(repoRoot, name);
-    if (existsSync(source)) cpSync(source, target, { recursive: true });
-    else mkdirSync(target, { recursive: true });
-  }
-}
-
-// A staged tree is only worth handing in if the game and its shots are there.
-function sanityCheckStagedFiles() {
-  const index = join(outputDir, 'game', 'index.html');
-  if (!existsSync(index) || !statSync(index).isFile()) {
-    throw new Error(`staged entry is missing its game: ${index}`);
-  }
-  const shots = join(outputDir, 'screenshots');
-  if (!existsSync(shots)) throw new Error(`staged entry is missing screenshots: ${shots}`);
-}
-
-// Build the dossier from the staged files and write it out.
-function writeDossierFile() {
-  let dossier: string;
-  try {
-    dossier = buildDossier(outputDir, DOSSIER_OPTIONS);
-  } catch (err) {
-    if (err instanceof DossierError) {
-      console.error(`main.ts: no dossier.json written: ${err.message}`);
-      process.exitCode = 1;
-      return;
-    }
+try {
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+} catch (err) {
+  if (err instanceof DossierError) {
+    console.error(`main.ts: no dossier.json written: ${err.message}`);
+    if (err.limit) console.error(`main.ts: the refusing cap is ${err.limit}`);
+    process.exitCode = 1;
+  } else {
     throw err;
   }
-  writeFileSync(join(outputDir, 'dossier.json'), dossier);
 }
-
-stageEntryFiles();
-sanityCheckStagedFiles();
-writeDossierFile();
-if (process.exitCode !== 1) console.log(`NOVA DRIFT staged in ${outputDir}`);
