@@ -1,70 +1,115 @@
-// NOVA DRIFT — Salvage Run: all tuning in one place.
-// The playfield is a 960x600 canvas. The salvage ship Kestrel flies free
-// anywhere in it; void drones stream in from above in escalating waves.
-export const CANVAS = { width: 960, height: 600 };
+// NOVA DRIFT — Salvage Run: tuning, the drone table and the wave table.
+// One file holds every number that shapes the game, so the feel can be
+// retuned without touching the simulation or the drawing.
 
-// Fixed simulation step (seconds) — the world advances in 1/60 slices.
-export const STEP = 1 / 60;
+export const VIEW = { width: 1280, height: 800 };
 
-// Where the ship is allowed to fly (below the HUD bar, inside the frame).
-export const FIELD = { left: 10, right: 950, top: 66, bottom: 590 };
-
-export const PLAYER = {
-  radius: 14,
-  speed: 345,        // top speed the drag model settles at
-  accel: 2700,       // thrust acceleration
-  drag: 6.2,         // velocity damping per second
+// The salvage ship Kestrel.
+export const SHIP = {
+  radius: 16,
+  accel: 2600,
+  maxSpeed: 460,
+  drag: 3.2,
   fireInterval: 0.16,
-  rapidInterval: 0.09,
-  bulletSpeed: 730,
-  lives: 3,
-  invulnerable: 2.0, // seconds of blink after a hit
-  bombs: 2,
+  rapidFireInterval: 0.075,
+  bulletSpeed: 780,
+  bulletDamage: 1,
+  startLives: 3,
+  startBombs: 2,
+  maxBombs: 5,
+  invulnerableAfterHit: 2.2,
+  respawnY: 660,
 };
 
-// Enemy table: hp, size, speed, score, colour, shape, and how often they shoot.
-export const ENEMIES = {
-  drone:  { hp: 1, radius: 15, speed: 72,  score: 100,  color: '#ff5d8f', shape: 'drone',  shootEvery: 2.6, bulletSpeed: 205 },
-  dart:   { hp: 1, radius: 12, speed: 195, score: 150,  color: '#ffb347', shape: 'dart',   shootEvery: 0,   bulletSpeed: 0 },
-  weaver: { hp: 2, radius: 16, speed: 112, score: 200,  color: '#b06bff', shape: 'weaver', shootEvery: 1.9, bulletSpeed: 245 },
-  tank:   { hp: 5, radius: 26, speed: 44,  score: 400,  color: '#ff3b30', shape: 'tank',   shootEvery: 3.2, bulletSpeed: 175 },
-  boss:   { hp: 60, radius: 52, speed: 58, score: 5000, color: '#ff2d78', shape: 'boss',   shootEvery: 1.4, bulletSpeed: 245 },
+// Scoring.
+export const SCORE = {
+  gem: 25,
+  waveClear: 100, // times the wave number
+  bossKill: 2000,
+  comboWindow: 2.6, // seconds a kill chain stays alive
+  comboStep: 5, // kills per multiplier step
+  maxMultiplier: 8,
 };
 
-// Wave recipe: how many of each drone type a wave brings, and how the
-// difficulty ramps (faster drones, shorter spawn gaps, tougher tanks).
-export const WAVES = {
-  bossEvery: 5,
-  spawnInterval: 1.15,
-  minSpawnInterval: 0.45,
-  intervalScale: 0.94, // spawn gap multiplier per wave
-  speedPerWave: 0.06,  // +6% enemy speed per wave
-  // Build the spawn queue for wave n (boss waves add the Void Maw on top).
-  comp(wave) {
-    const queue = [];
-    const add = (type, n) => { for (let i = 0; i < n; i++) queue.push(type); };
-    add('drone', 4 + wave);
-    if (wave >= 2) add('dart', 2 + Math.floor(wave / 2));
-    if (wave >= 3) add('weaver', 1 + Math.floor(wave / 2));
-    if (wave >= 4) add('tank', Math.floor(wave / 3));
-    return queue;
+// Power-up durations, in seconds.
+export const POWER_TIMERS = {
+  triple: 12,
+  rapid: 10,
+  shield: 12,
+  magnet: 10,
+};
+
+// The bomb: damage to every drone on screen, and it wipes enemy bullets.
+export const BOMB = {
+  damage: 30,
+  flash: 0.45,
+  shake: 14,
+};
+
+// One drone kind: how it looks, moves and pays.
+export const DRONES = {
+  mite: {
+    label: 'MITE',
+    hp: 1, score: 50, radius: 13, speed: 150, color: '#ff5d8f',
+    glow: '#ff2e63', fire: 0,
+  },
+  weaver: {
+    label: 'WEAVER',
+    hp: 2, score: 100, radius: 16, speed: 120, color: '#ffb020',
+    glow: '#ff8c00', fire: 0,
+  },
+  gunner: {
+    label: 'GUNNER',
+    hp: 3, score: 150, radius: 18, speed: 80, color: '#c26bff',
+    glow: '#9d4edd', fire: 2.1, // seconds between aimed shots
+  },
+  brute: {
+    label: 'BRUTE',
+    hp: 6, score: 250, radius: 26, speed: 55, color: '#ff4d4d',
+    glow: '#ff1e1e', fire: 3.4,
   },
 };
 
-// Scoring: kills chain a combo; every 4 chained kills raise the multiplier
-// (x1..x8) until the 2.5s combo window runs out or the ship is hit.
-export const COMBO = { window: 2.5, maxMult: 8, salvage: 25, waveBonus: 100 };
-
-// Power-up drops: colour, HUD label, and how long the effect lasts (0 = instant).
-export const POWERUPS = {
-  spread: { color: '#4de3ff', label: 'TRIPLE SHOT', dur: 12 },
-  rapid:  { color: '#ffe14d', label: 'RAPID FIRE',  dur: 10 },
-  shield: { color: '#7dff8a', label: 'SHIELD',      dur: 10 },
-  bomb:   { color: '#ff8a5c', label: '+1 BOMB',      dur: 0 },
-  magnet: { color: '#c98aff', label: 'MAGNET',       dur: 12 },
+// The Void Maw, boss of every fifth wave.
+export const BOSS = {
+  label: 'VOID MAW',
+  hp: 80, score: 2000, radius: 64,
+  color: '#ff2e63', glow: '#ff006e',
+  ringInterval: 3.2, // seconds between radial bullet rings
+  summonInterval: 6.5, // seconds between mite escorts
 };
 
-// Chance a destroyed enemy leaves something behind (salvage or a power-up).
-export const DROP_CHANCE = 0.22;
+// Waves: which drones a wave fields, before the count scaling below.
+// Boss waves (every 5th) field the Void Maw plus a light escort.
+export function waveComposition(wave) {
+  const table = [
+    ['mite', 'mite', 'mite', 'weaver'],
+    ['mite', 'mite', 'weaver', 'weaver'],
+    ['mite', 'weaver', 'weaver', 'gunner'],
+    ['weaver', 'weaver', 'gunner', 'gunner'],
+    ['mite', 'weaver', 'gunner', 'brute'],
+    ['weaver', 'gunner', 'gunner', 'brute'],
+    ['gunner', 'gunner', 'brute', 'brute'],
+    ['weaver', 'weaver', 'gunner', 'brute'],
+  ];
+  const row = table[(wave - 1) % table.length];
+  const count = 6 + wave * 2;
+  const kinds = [];
+  for (let i = 0; i < count; i++) kinds.push(row[i % row.length]);
+  return kinds;
+}
 
-export const STAR_COUNT = 90;
+// How fast a wave's drones get, and how many hit points they gain, as
+// the run goes on. Kept gentle: the pressure comes from numbers, not
+// from drones that outrun the ship.
+export function waveScaling(wave) {
+  return {
+    speed: 1 + Math.min(0.6, (wave - 1) * 0.05),
+    hpBonus: wave >= 6 ? 1 : 0,
+  };
+}
+
+export const POWERUPS = ['triple', 'rapid', 'shield', 'magnet', 'bomb'];
+export const POWERUP_DROP_CHANCE = 0.12;
+export const GEM_DROP_CHANCE = 0.85;
+export const GEM_SCORE = 25;

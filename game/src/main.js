@@ -1,238 +1,229 @@
-// NOVA DRIFT — main loop and screen state machine.
-// Title -> play -> wave-clear -> play ... -> game over -> (instant rematch).
-// The game exposes window.__game for playtests and window.__shotReady for
-// screenshot staging: ?shot=<start|play|boss|end>&seed=<n> stages a scene
-// deterministically from the seeded RNG.
-import { CANVAS, STEP } from './config.js';
-import { mulberry32, seededFromQuery } from './random.js';
-import { liveInput, scriptedInput } from './input.js';
-import { Sfx } from './audio.js';
-import {
-  createGame,
-  EVENT_BOMB, EVENT_BOSS, EVENT_COIN, EVENT_HIT, EVENT_KILL,
-  EVENT_OVER, EVENT_POWER, EVENT_WAVE,
-  PHASE_OVER, PHASE_PLAY, PHASE_TITLE, PHASE_WAVE_CLEAR,
-} from './world.js';
-import { draw } from './render.js';
-import { stageShot } from './shots.js';
+// NOVA DRIFT — Salvage Run: the loop and the screen state machine.
+// Title → how-to → play ⇄ pause → game over → instant rematch.
+// The world owns the simulation; this file owns the frame, the keys, the
+// clicks and the handoff to the screenshot staging.
+//
+// The playtest driver reads window.__game ({ game, screen, paused }) and
+// window.__shotReady; those names are part of the contract.
+
+import { VIEW } from './config.js';
+import { makeRng } from './random.js';
+import { createInput, steering, firing, wasPressed, clearPressed } from './input.js';
+import { createAudio } from './audio.js';
+import { createWorld, startRun, step, useBomb } from './world.js';
+import { render, buttonsFor } from './render.js';
+import { stageShot, autopilot, canvasPos } from './shots.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
 
-const rng = mulberry32(seededFromQuery());
-const api = createGame(rng);
-const game = api.game;
-const sfx = new Sfx();
+const params = new URLSearchParams(window.location.search);
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isFinite(seedParam) ? seedParam : (Date.now() % 2147483647);
 
-// Load the saved best score (guarded: the game plays fine without storage).
+const BEST_KEY = 'nova-drift-best';
+let best = 0;
 try {
-  const saved = Number(localStorage.getItem('nova-drift-best'));
-  if (Number.isFinite(saved) && saved > 0) game.best = saved;
-} catch { /* storage unavailable: best starts at 0 */ }
+  best = Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+} catch {
+  best = 0;
+}
+
+let world = createWorld(makeRng(seed), best);
+const input = createInput(canvas);
+const audio = createAudio();
+
+// The screenshot staging runs once, synchronously, before the first
+// frame: it fast-forwards the real game to the requested scene.
+const shotMode = stageShot(world, input);
+let autoDrive = shotMode === 'autopilot';
+
+// window.__game is the driver's window into the game: the live world,
+// the current screen and the pause flag, always the current run's.
+window.__game = {
+  get game() { return world; },
+  get screen() { return world.screen; },
+  get paused() { return world.paused; },
+};
+if (!('__shotReady' in window)) window.__shotReady = false;
+
+let hoverButton = null;
+let lastScreen = world.screen;
 
 function saveBest() {
-  try { localStorage.setItem('nova-drift-best', String(game.best)); } catch { /* ignore */ }
-}
-
-// Buttons are canvas-space rectangles; clicks are mapped from the page.
-const BUTTONS = {
-  title: [
-    { id: 'start', label: '▶  LAUNCH RUN', sub: 'or press ENTER', x: 330, y: 330, w: 300, h: 64 },
-    { id: 'how', label: 'HOW TO FLY', sub: 'controls & scoring', x: 330, y: 408, w: 300, h: 64 },
-  ],
-  over: [
-    { id: 'again', label: '↻  FLY AGAIN', sub: 'or press R', x: 330, y: 330, w: 300, h: 64 },
-    { id: 'title', label: 'TITLE SCREEN', sub: 'or press T', x: 330, y: 408, w: 300, h: 64 },
-  ],
-};
-
-let screen = PHASE_TITLE;
-let paused = false;
-let showHow = false;
-let time = 0;
-let last = performance.now();
-let acc = 0;
-
-const input = liveInput();
-
-// Attract mode: a few drones drift behind the title screen.
-function seedAttract() {
-  api.reset();
-  const kinds = ['drone', 'weaver', 'dart'];
-  const colors = ['#ff5d8f', '#b06bff', '#ffb347'];
-  for (let i = 0; i < 5; i++) {
-    const e = {
-      active: true, type: kinds[i % 3],
-      x: 80 + rng() * 800, y: 90 + rng() * 260,
-      vx: 0, vy: 20 + rng() * 20,
-      radius: 15, hp: 1, maxHp: 1, score: 100,
-      color: colors[i % 3], shape: kinds[i % 3],
-      shootTimer: 99, t: rng() * 6, baseX: 0, entered: true,
-    };
-    e.baseX = e.x;
-    game.enemies.push(e);
+  try {
+    window.localStorage.setItem(BEST_KEY, String(world.best));
+  } catch {
+    // Private mode or no storage: the run still counts.
   }
 }
-seedAttract();
 
-function announce(text) {
-  if (statusEl) statusEl.textContent = text;
-}
-
-function startRun() {
-  sfx.ensure();
-  api.startRun();
-  screen = PHASE_PLAY;
-  paused = false;
-  showHow = false;
-  announce(`Wave 1. Score 0. ${game.lives} lives.`);
+function announce() {
+  if (!statusEl) return;
+  const s = world.screen;
+  statusEl.textContent =
+    s === 'title' ? 'NOVA DRIFT Salvage Run. Title screen. Press Enter to launch.'
+    : s === 'howto' ? 'How to fly. Press Enter to go back.'
+    : s === 'play' ? `Playing. Wave ${world.wave}, score ${world.score}.`
+    : s === 'paused' ? 'Paused. Press P to resume.'
+    : `Game over. Final score ${world.finalScore}. Press R to fly again.`;
 }
 
 function toTitle() {
-  api.reset();
-  seedAttract();
-  screen = PHASE_TITLE;
-  paused = false;
-  showHow = false;
+  world = createWorld(makeRng((Date.now() % 2147483647) || 1), world.best);
+  world.screen = 'title';
+  world.phase = 'title';
+  autoDrive = false;
+  input.script = null;
+  clearPressed(input);
+  announce();
 }
 
-function handleEvents(events) {
-  if (events & EVENT_KILL) sfx.enemyDown();
-  if (events & EVENT_COIN) sfx.coin();
-  if (events & EVENT_POWER) sfx.power();
-  if (events & EVENT_HIT) sfx.hit();
-  if (events & EVENT_BOMB) sfx.bomb();
-  if (events & EVENT_WAVE) {
-    sfx.wave();
-    announce(`Wave ${game.wave} clear. Score ${game.score}.`);
-  }
-  if (events & EVENT_BOSS) {
-    sfx.boss();
-    announce('Warning: the Void Maw approaches.');
-  }
-  if (events & EVENT_OVER) {
-    sfx.over();
-    screen = PHASE_OVER;
-    saveBest();
-    announce(`Game over. Final score ${game.finalScore}. Wave ${game.wave}.`);
-  }
+function launch() {
+  audio.unlock();
+  startRun(world);
+  autoDrive = false;
+  input.script = null;
+  clearPressed(input);
+  announce();
 }
 
-function clickButton(mx, my) {
-  const list = screen === PHASE_TITLE ? BUTTONS.title : screen === PHASE_OVER ? BUTTONS.over : [];
-  for (const b of list) {
-    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) return b.id;
+function hitButton(x, y) {
+  for (const b of buttonsFor(world.screen)) {
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b.id;
   }
   return null;
 }
 
-canvas.addEventListener('pointerdown', (e) => {
-  sfx.ensure();
-  const rect = canvas.getBoundingClientRect();
-  const mx = ((e.clientX - rect.left) / rect.width) * CANVAS.width;
-  const my = ((e.clientY - rect.top) / rect.height) * CANVAS.height;
-  const hit = clickButton(mx, my);
-  if (hit === 'start' || hit === 'again') startRun();
-  else if (hit === 'how') showHow = !showHow;
-  else if (hit === 'title') toTitle();
-});
+function onClick(clientX, clientY) {
+  const pos = canvasPos(canvas, clientX, clientY);
+  const button = hitButton(pos.x, pos.y);
+  const screen = world.screen;
+  if (screen === 'title') {
+    if (button === 'howto') {
+      world.screen = 'howto';
+      announce();
+      return;
+    }
+    launch();
+    return;
+  }
+  if (screen === 'howto') {
+    world.screen = 'title';
+    announce();
+    return;
+  }
+  if (screen === 'paused') {
+    if (button === 'quit') {
+      toTitle();
+      return;
+    }
+    resume();
+    return;
+  }
+  if (screen === 'over') {
+    if (button === 'title') {
+      toTitle();
+      return;
+    }
+    launch();
+    return;
+  }
+}
 
-window.addEventListener('keydown', (e) => {
-  if (e.code === 'Enter' && (screen === PHASE_TITLE || screen === PHASE_OVER)) { startRun(); return; }
-  if (e.code === 'KeyR' && screen === PHASE_OVER) { startRun(); return; }
-  if (e.code === 'KeyT' && screen === PHASE_OVER) { toTitle(); return; }
-  if (e.code === 'KeyH' && screen === PHASE_TITLE) { showHow = !showHow; return; }
-  if (e.code === 'KeyP' && screen === PHASE_PLAY) { paused = !paused; return; }
-  if (e.code === 'KeyM') { sfx.toggleMute(); return; }
-  if (e.code === 'KeyR' && screen === PHASE_PLAY) { startRun(); return; }
-  if (e.code === 'Escape' && screen === PHASE_PLAY) { paused = true; }
+function pause() {
+  world.paused = true;
+  world.screen = 'paused';
+  announce();
+}
+
+function resume() {
+  world.paused = false;
+  world.screen = 'play';
+  clearPressed(input);
+  announce();
+}
+
+canvas.addEventListener('click', (e) => {
+  audio.unlock();
+  onClick(e.clientX, e.clientY);
 });
+canvas.addEventListener('mousemove', (e) => {
+  const pos = canvasPos(canvas, e.clientX, e.clientY);
+  hoverButton = hitButton(pos.x, pos.y);
+});
+window.addEventListener('keydown', () => audio.unlock(), { once: false });
+
+let last = performance.now();
+let savedBest = world.best;
 
 function frame(now) {
-  requestAnimationFrame(frame);
-  const dt = Math.min(0.1, (now - last) / 1000);
+  const dt = Math.min(0.033, Math.max(0, (now - last) / 1000));
   last = now;
-  time += dt;
-  if (!paused && screen === PHASE_PLAY) {
-    acc += dt;
-    while (acc >= STEP) {
-      acc -= STEP;
-      const events = api.step(STEP, input);
-      if (events) handleEvents(events);
-      if (screen !== PHASE_PLAY) break;
+
+  const screen = world.screen;
+
+  // --- screen keys ---
+  if (screen === 'title') {
+    if (wasPressed(input, 'Enter') || wasPressed(input, 'Space')) launch();
+    else if (wasPressed(input, 'KeyH')) {
+      world.screen = 'howto';
+      announce();
     }
-  } else if (!paused && screen === PHASE_TITLE) {
-    // Attract drones drift; the starfield scrolls.
-    acc += dt;
-    while (acc >= STEP) {
-      acc -= STEP;
-      api.step(STEP, scriptedInput());
-      for (const e of game.enemies) {
-        if (!e.active) continue;
-        e.y += e.vy * STEP;
-        e.x = e.baseX + Math.sin(e.t + time) * 40;
-        if (e.y > CANVAS.height + 30) {
-          e.y = -30;
-          e.baseX = 80 + rng() * 800;
-        }
-      }
+  } else if (screen === 'howto') {
+    if (wasPressed(input, 'Enter') || wasPressed(input, 'Escape') || wasPressed(input, 'KeyH')) {
+      world.screen = 'title';
+      announce();
     }
-  } else if (screen === PHASE_OVER) {
-    acc += dt;
-    while (acc >= STEP) {
-      acc -= STEP;
-      api.step(STEP, scriptedInput());
+  } else if (screen === 'play') {
+    if (wasPressed(input, 'KeyP') || wasPressed(input, 'Escape')) {
+      pause();
+    } else if (wasPressed(input, 'KeyX')) {
+      useBomb(world, audio);
+    }
+  } else if (screen === 'paused') {
+    if (wasPressed(input, 'KeyP') || wasPressed(input, 'Escape') || wasPressed(input, 'Enter')) {
+      resume();
+    } else if (wasPressed(input, 'KeyQ')) {
+      toTitle();
+    }
+  } else if (screen === 'over') {
+    if (wasPressed(input, 'KeyR') || wasPressed(input, 'Enter') || wasPressed(input, 'Space')) {
+      launch();
+    } else if (wasPressed(input, 'KeyT')) {
+      toTitle();
     }
   }
-  const buttons = screen === PHASE_TITLE ? BUTTONS.title : screen === PHASE_OVER ? BUTTONS.over : [];
-  draw(ctx, game, api.stars, time, paused && screen === PHASE_PLAY ? 'paused' : screen, buttons);
-  if (showHow && screen === PHASE_TITLE) drawHow();
+
+  // --- simulate ---
+  if (world.screen === 'play' && !world.paused) {
+    if (autoDrive) input.script = autopilot(world);
+    const steer = steering(input);
+    const frameInput = {
+      mx: steer.mx,
+      my: steer.my,
+      mouse: steer.mouse,
+      fire: firing(input),
+    };
+    step(world, frameInput, dt, audio);
+    if (world.phase === 'over' && world.best !== savedBest) {
+      savedBest = world.best;
+      saveBest();
+    }
+  } else if (world.screen === 'title' || world.screen === 'howto') {
+    // The title screen stays alive: attract drones drift, stars twinkle.
+    step(world, null, dt, null);
+  }
+
+  if (world.screen !== lastScreen) {
+    lastScreen = world.screen;
+    announce();
+  }
+
+  render(ctx, world, hoverButton);
+  requestAnimationFrame(frame);
 }
 
-function drawHow() {
-  ctx.save();
-  ctx.fillStyle = 'rgba(4,8,20,0.88)';
-  ctx.fillRect(90, 300, 780, 190);
-  ctx.strokeStyle = '#37e6ff';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(90, 300, 780, 190);
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#eafcff';
-  ctx.font = 'bold 18px "Courier New", monospace';
-  ctx.fillText('HOW TO FLY', 120, 330);
-  ctx.fillStyle = '#dfe9ff';
-  ctx.font = '15px "Courier New", monospace';
-  const lines = [
-    'Move: WASD or arrow keys. Fire: hold SPACE (auto-aim is off — aim with your ship).',
-    'Bomb: X clears every drone on screen (bosses take 20 damage). You start with 2.',
-    'Kills chain a combo: 4 kills raise your multiplier, up to x8. Getting hit resets it.',
-    'Salvage gems are worth 25 x multiplier. Drones sometimes drop power-ups:',
-    'TRIPLE SHOT, RAPID FIRE, SHIELD, MAGNET, +1 BOMB. Every 5th wave the Void Maw arrives.',
-    'Wave-clear bonus: 100 x wave number. Three lives — make them count, pilot.',
-  ];
-  lines.forEach((line, i) => ctx.fillText(line, 120, 360 + i * 20));
-  ctx.restore();
-}
-
-// Screenshot staging: ?shot=start|play|boss|end stages a deterministic scene
-// from the seeded RNG, then signals readiness.
-const params = new URLSearchParams(location.search);
-const shotName = params.get('shot');
-if (shotName) {
-  const staged = stageShot(shotName, api);
-  screen = staged.screen;
-  if (screen === PHASE_OVER) saveBest();
-  window.__shotReady = true;
-}
-
-window.__game = {
-  game,
-  api,
-  startRun,
-  toTitle,
-  get screen() { return screen; },
-  get paused() { return paused; },
-};
-
+announce();
 requestAnimationFrame(frame);

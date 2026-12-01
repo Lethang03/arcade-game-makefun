@@ -1,491 +1,732 @@
-// NOVA DRIFT world: pure simulation, no drawing and no browser in it.
-// The player ship, drone waves, the Void Maw boss, bullets, salvage,
-// power-ups, combos and bombs. step() advances one fixed step and returns
-// event flags, so the caller can react (sounds, shake) without the world
-// knowing about screens or audio.
-import { CANVAS, COMBO, DROP_CHANCE, ENEMIES, FIELD, PLAYER, POWERUPS, STAR_COUNT, WAVES } from './config.js';
+// NOVA DRIFT — Salvage Run: the simulation. One state object holds the
+// ship, the drones, the boss, the bullets, the salvage, the combo and the
+// score; step() advances it one frame from the input. The renderer only
+// reads it, never writes it.
+//
+// The driver for screenshots and playtests reads these fields, so their
+// names are part of the contract: phase, score, lives, wave, kills,
+// combo, mult, enemies, bullets, pickups, boss {hp, maxHp, entered},
+// finalScore.
 
-export const PHASE_TITLE = 'title';
-export const PHASE_PLAY = 'play';
-export const PHASE_WAVE_CLEAR = 'clear';
-export const PHASE_OVER = 'over';
+import {
+  VIEW, SHIP, SCORE, POWER_TIMERS, BOMB, DRONES, BOSS,
+  waveComposition, waveScaling, POWERUPS,
+  POWERUP_DROP_CHANCE, GEM_DROP_CHANCE, GEM_SCORE,
+} from './config.js';
+import { pick, range } from './random.js';
 
-// Event flags returned by step() — bitmask, several can fire in one step.
-export const EVENT_KILL = 1;
-export const EVENT_HIT = 2;
-export const EVENT_COIN = 4;
-export const EVENT_OVER = 8;
-export const EVENT_POWER = 16;
-export const EVENT_WAVE = 32;
-export const EVENT_BOSS = 64;
-export const EVENT_BOMB = 128;
+export function createWorld(rng, bestScore) {
+  const stars = [];
+  for (let i = 0; i < 110; i++) {
+    stars.push({
+      x: rng() * VIEW.width,
+      y: rng() * VIEW.height,
+      speed: 18 + rng() * 60,
+      size: rng() < 0.85 ? 1 : 2,
+      tw: rng() * Math.PI * 2,
+    });
+  }
+  const state = {
+    rng,
+    phase: 'title', // title | playing | over
+    screen: 'title',
+    paused: false,
+    time: 0,
+    score: 0,
+    lives: SHIP.startLives,
+    bombs: SHIP.startBombs,
+    wave: 0,
+    kills: 0,
+    combo: 0,
+    comboTimer: 0,
+    mult: 1,
+    enemies: [],
+    bullets: [], // the player's bullets
+    enemyBullets: [],
+    pickups: [], // salvage gems and power-ups
+    particles: [],
+    stars,
+    boss: null,
+    ship: {
+      x: VIEW.width / 2, y: SHIP.respawnY, vx: 0, vy: 0,
+      invuln: 0, fireTimer: 0, alive: true,
+    },
+    timers: { triple: 0, rapid: 0, shield: 0, magnet: 0 },
+    bombFlash: 0,
+    shake: 0,
+    waveState: 'idle', // idle | spawning | fighting | clear | intermission
+    spawnQueue: [],
+    spawnTimer: 0,
+    clearTimer: 0,
+    finalScore: 0,
+    best: bestScore || 0,
+    newBest: false,
+    waveBonus: 0,
+    attract: [],
+  };
+  seedAttract(state);
+  return state;
+}
 
-const TAU = Math.PI * 2;
+// A few drones drift down the title screen so it is alive before launch.
+function seedAttract(state) {
+  state.attract = [];
+  const kinds = Object.keys(DRONES);
+  for (let i = 0; i < 9; i++) {
+    state.attract.push({
+      kind: kinds[i % kinds.length],
+      x: range(state.rng, 60, VIEW.width - 60),
+      y: range(state.rng, 0, VIEW.height),
+      speed: range(state.rng, 24, 60),
+      sway: range(state.rng, 0, Math.PI * 2),
+      r: DRONES[kinds[i % kinds.length]].radius,
+    });
+  }
+}
 
-function distSq(ax, ay, bx, by) {
+// Begin a fresh run: reset everything and open wave 1.
+export function startRun(state) {
+  state.phase = 'playing';
+  state.screen = 'play';
+  state.paused = false;
+  state.time = 0;
+  state.score = 0;
+  state.lives = SHIP.startLives;
+  state.bombs = SHIP.startBombs;
+  state.wave = 0;
+  state.kills = 0;
+  state.combo = 0;
+  state.comboTimer = 0;
+  state.mult = 1;
+  state.enemies = [];
+  state.bullets = [];
+  state.enemyBullets = [];
+  state.pickups = [];
+  state.particles = [];
+  state.boss = null;
+  state.ship.x = VIEW.width / 2;
+  state.ship.y = SHIP.respawnY;
+  state.ship.vx = 0;
+  state.ship.vy = 0;
+  state.ship.invuln = 1;
+  state.ship.fireTimer = 0;
+  state.ship.alive = true;
+  state.timers = { triple: 0, rapid: 0, shield: 0, magnet: 0 };
+  state.bombFlash = 0;
+  state.shake = 0;
+  state.finalScore = 0;
+  state.newBest = false;
+  state.waveBonus = 0;
+  state.attract = [];
+  nextWave(state);
+}
+
+// Open the next wave: build its spawn queue, or the boss on a fifth wave.
+export function nextWave(state) {
+  state.wave += 1;
+  state.waveState = 'spawning';
+  state.spawnTimer = 0.4;
+  const scale = waveScaling(state.wave);
+  state.spawnQueue = waveComposition(state.wave).map((kind) => ({ kind, scale }));
+  if (state.wave % 5 === 0) {
+    summonBoss(state);
+    // A boss wave fields a light escort, not the full queue.
+    state.spawnQueue = state.spawnQueue.slice(0, 6);
+  }
+}
+
+export function summonBoss(state) {
+  state.boss = {
+    kind: 'boss',
+    x: VIEW.width / 2,
+    y: -90,
+    vx: 0,
+    vy: 0,
+    t: 0,
+    hp: BOSS.hp,
+    maxHp: BOSS.hp,
+    r: BOSS.radius,
+    entered: false,
+    ringTimer: 2.2,
+    summonTimer: BOSS.summonInterval,
+  };
+}
+
+function spawnDrone(state, kind, scale) {
+  const def = DRONES[kind];
+  const hp = def.hp + (scale.hpBonus || 0);
+  state.enemies.push({
+    kind,
+    x: range(state.rng, 50, VIEW.width - 50),
+    y: range(state.rng, -90, -30),
+    vx: 0,
+    vy: 0,
+    hp,
+    maxHp: hp,
+    r: def.radius,
+    score: def.score,
+    color: def.color,
+    glow: def.glow,
+    speed: def.speed * scale.speed,
+    fireTimer: range(state.rng, 1.2, 2.6),
+    fireEvery: def.fire || 0,
+    sway: range(state.rng, 0, Math.PI * 2),
+    swaySpeed: range(state.rng, 1.2, 2.4),
+    hoverY: range(state.rng, 130, 260),
+    t: 0,
+  });
+}
+
+function burst(state, x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = state.rng() * Math.PI * 2;
+    const s = range(state.rng, speed * 0.3, speed);
+    state.particles.push({
+      kind: 'spark',
+      x, y,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: range(state.rng, 0.3, 0.7), maxLife: 0.7,
+      size: range(state.rng, 2, 4.5), color,
+    });
+  }
+}
+
+function floater(state, x, y, text, color) {
+  state.particles.push({
+    kind: 'text', x, y, vx: 0, vy: -46,
+    life: 0.9, maxLife: 0.9, size: 15, color, text,
+  });
+}
+
+function addScore(state, base, x, y) {
+  const gained = base * state.mult;
+  state.score += gained;
+  if (x !== undefined) floater(state, x, y, `+${gained}`, '#7df9ff');
+  return gained;
+}
+
+// A kill feeds the combo: each kill inside the window raises the chain,
+// and every five chained kills step the multiplier up, to x8.
+function noteKill(state) {
+  state.kills += 1;
+  state.combo += 1;
+  state.comboTimer = SCORE.comboWindow;
+  state.mult = Math.min(
+    SCORE.maxMultiplier,
+    1 + Math.floor(state.combo / SCORE.comboStep),
+  );
+}
+
+function dropSalvage(state, enemy) {
+  if (state.rng() < GEM_DROP_CHANCE) {
+    const n = 1 + Math.floor(state.rng() * 3);
+    for (let i = 0; i < n; i++) {
+      state.pickups.push({
+        kind: 'gem',
+        x: enemy.x + range(state.rng, -14, 14),
+        y: enemy.y + range(state.rng, -10, 10),
+        vx: range(state.rng, -30, 30),
+        vy: range(state.rng, 30, 90),
+        r: 7,
+      });
+    }
+  }
+  if (state.rng() < POWERUP_DROP_CHANCE) {
+    state.pickups.push({
+      kind: 'power',
+      power: pick(state.rng, POWERUPS),
+      x: enemy.x,
+      y: enemy.y,
+      vx: 0,
+      vy: 55,
+      r: 13,
+    });
+  }
+}
+
+function applyPowerup(state, power) {
+  const t = state.timers;
+  if (power === 'triple') t.triple = POWER_TIMERS.triple;
+  else if (power === 'rapid') t.rapid = POWER_TIMERS.rapid;
+  else if (power === 'shield') t.shield = POWER_TIMERS.shield;
+  else if (power === 'magnet') t.magnet = POWER_TIMERS.magnet;
+  else if (power === 'bomb') state.bombs = Math.min(SHIP.maxBombs, state.bombs + 1);
+}
+
+function killDrone(state, enemy, audio) {
+  noteKill(state);
+  addScore(state, enemy.score, enemy.x, enemy.y);
+  burst(state, enemy.x, enemy.y, enemy.glow, enemy.r > 20 ? 22 : 14, 260);
+  dropSalvage(state, enemy);
+  if (audio) audio.explode(enemy.r > 20);
+}
+
+function killBoss(state, audio) {
+  if (!state.boss) return;
+  noteKill(state);
+  addScore(state, BOSS.score, state.boss.x, state.boss.y);
+  burst(state, state.boss.x, state.boss.y, BOSS.glow, 60, 420);
+  burst(state, state.boss.x, state.boss.y, '#ffffff', 30, 300);
+  state.particles.push({
+    kind: 'ring', x: state.boss.x, y: state.boss.y,
+    vx: 0, vy: 0, life: 0.6, maxLife: 0.6, size: 10, color: '#ff2e63',
+  });
+  for (let i = 0; i < 6; i++) dropSalvage(state, state.boss);
+  if (audio) audio.explode(true);
+  state.boss = null;
+}
+
+// The bomb: every drone takes heavy damage, every enemy bullet is wiped,
+// the screen flashes. It never hurts the ship.
+export function useBomb(state, audio) {
+  if (state.phase !== 'playing' || state.paused) return false;
+  if (state.bombs <= 0) return false;
+  state.bombs -= 1;
+  state.bombFlash = BOMB.flash;
+  state.shake = BOMB.shake;
+  state.enemyBullets = [];
+  for (const e of state.enemies) {
+    e.hp -= BOMB.damage;
+    burst(state, e.x, e.y, '#ffffff', 6, 200);
+  }
+  if (state.boss) {
+    state.boss.hp -= BOMB.damage;
+    burst(state, state.boss.x, state.boss.y, '#ffffff', 16, 320);
+  }
+  if (audio) audio.bomb();
+  return true;
+}
+
+// A hit on the ship: the shield eats it, else a life is lost. At zero
+// lives the run ends and the game-over screen takes the final score.
+export function hurtPlayer(state, audio) {
+  const ship = state.ship;
+  if (state.phase !== 'playing' || ship.invuln > 0 || !ship.alive) return;
+  if (state.timers.shield > 0) {
+    state.timers.shield = 0;
+    ship.invuln = 1.4;
+    burst(state, ship.x, ship.y, '#7df9ff', 18, 300);
+    floater(state, ship.x, ship.y - 30, 'SHIELD DOWN', '#7df9ff');
+    if (audio) audio.hit();
+    return;
+  }
+  state.lives -= 1;
+  state.combo = 0;
+  state.mult = 1;
+  state.comboTimer = 0;
+  burst(state, ship.x, ship.y, '#ff5d8f', 30, 380);
+  state.shake = 10;
+  if (audio) audio.hit();
+  if (state.lives <= 0) {
+    ship.alive = false;
+    state.phase = 'over';
+    state.screen = 'over';
+    state.finalScore = state.score;
+    state.newBest = state.score > state.best;
+    if (state.newBest) state.best = state.score;
+    // Score popups would drift across the game-over panel; drop them.
+    state.particles = state.particles.filter((p) => p.kind !== 'text');
+    if (audio) audio.gameOver();
+  } else {
+    ship.invuln = SHIP.invulnerableAfterHit;
+    ship.x = VIEW.width / 2;
+    ship.y = SHIP.respawnY;
+    ship.vx = 0;
+    ship.vy = 0;
+  }
+}
+
+function firePlayer(state, audio) {
+  const ship = state.ship;
+  const triple = state.timers.triple > 0;
+  const angles = triple ? [-0.16, 0, 0.16] : [0];
+  for (const a of angles) {
+    state.bullets.push({
+      x: ship.x + Math.sin(a) * 10,
+      y: ship.y - 18,
+      vx: Math.sin(a) * SHIP.bulletSpeed,
+      vy: -Math.cos(a) * SHIP.bulletSpeed,
+      r: 4,
+      dmg: SHIP.bulletDamage,
+    });
+  }
+  if (audio) audio.shoot();
+}
+
+function enemyShoot(state, enemy) {
+  const ship = state.ship;
+  const dx = ship.x - enemy.x;
+  const dy = ship.y - enemy.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const speed = 230;
+  state.enemyBullets.push({
+    x: enemy.x, y: enemy.y + enemy.r,
+    vx: (dx / d) * speed, vy: (dy / d) * speed,
+    r: 5,
+  });
+  if (enemy.kind === 'brute') {
+    // Brutes fire a three-way spread.
+    for (const a of [-0.35, 0.35]) {
+      state.enemyBullets.push({
+        x: enemy.x, y: enemy.y + enemy.r,
+        vx: (dx / d) * speed + Math.sin(a) * 120,
+        vy: (dy / d) * speed + Math.cos(a) * 60,
+        r: 5,
+      });
+    }
+  }
+}
+
+function bossRing(state) {
+  const n = 12;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + state.boss.t * 0.3;
+    state.enemyBullets.push({
+      x: state.boss.x, y: state.boss.y,
+      vx: Math.cos(a) * 175, vy: Math.sin(a) * 175,
+      r: 6,
+    });
+  }
+}
+
+function dist2(ax, ay, bx, by) {
   const dx = ax - bx;
   const dy = ay - by;
   return dx * dx + dy * dy;
 }
 
-export function createGame(random) {
-  const stars = [];
-  for (let i = 0; i < STAR_COUNT; i++) {
-    stars.push({
-      x: random() * CANVAS.width,
-      y: random() * CANVAS.height,
-      s: 0.4 + random() * 1.6,
-      v: 12 + random() * 55,
-    });
-  }
-
-  const game = {
-    phase: PHASE_TITLE,
-    player: { x: CANVAS.width / 2, y: 500, vx: 0, vy: 0, radius: PLAYER.radius, invulnerable: 0, fireTimer: 0, alive: true },
-    enemies: [],
-    bullets: [],
-    particles: [],
-    pickups: [],
-    score: 0,
-    best: 0,
-    lives: PLAYER.lives,
-    bombs: PLAYER.bombs,
-    wave: 1,
-    combo: 0,
-    comboTimer: 0,
-    mult: 1,
-    kills: 0,
-    waveQueue: [],
-    spawnTimer: 0,
-    waveTimer: 0,
-    boss: null,
-    shake: 0,
-    flash: 0,
-    banner: '',
-    bannerTimer: 0,
-    power: { spread: 0, rapid: 0, shield: 0, magnet: 0 },
-    powerMsg: '',
-    powerMsgTimer: 0,
-    elapsed: 0,
-    time: 0,
-    finalScore: 0,
-  };
-
-  function reset() {
-    game.phase = PHASE_TITLE;
-    const p = game.player;
-    p.x = CANVAS.width / 2; p.y = 500; p.vx = 0; p.vy = 0;
-    p.invulnerable = 0; p.fireTimer = 0; p.alive = true;
-    game.enemies = []; game.bullets = []; game.particles = []; game.pickups = [];
-    game.score = 0; game.lives = PLAYER.lives; game.bombs = PLAYER.bombs;
-    game.wave = 1; game.combo = 0; game.comboTimer = 0; game.mult = 1; game.kills = 0;
-    game.waveQueue = []; game.spawnTimer = 0; game.waveTimer = 0; game.boss = null;
-    game.shake = 0; game.flash = 0; game.banner = ''; game.bannerTimer = 0;
-    game.power = { spread: 0, rapid: 0, shield: 0, magnet: 0 };
-    game.powerMsg = ''; game.powerMsgTimer = 0;
-    game.elapsed = 0; game.time = 0; game.finalScore = 0;
-  }
-
-  function startRun() {
-    reset();
-    game.phase = PHASE_PLAY;
-    startWave(1);
-  }
-
-  function startWave(n) {
-    game.wave = n;
-    game.waveQueue = WAVES.comp(n);
-    // Shuffle the queue so the wave never arrives in type order.
-    for (let i = game.waveQueue.length - 1; i > 0; i--) {
-      const j = Math.floor(random() * (i + 1));
-      const tmp = game.waveQueue[i];
-      game.waveQueue[i] = game.waveQueue[j];
-      game.waveQueue[j] = tmp;
-    }
-    game.spawnTimer = 0.6;
-    game.waveTimer = 0;
-    const isBoss = n % WAVES.bossEvery === 0;
-    game.banner = isBoss ? `WAVE ${n} — THE VOID MAW` : `WAVE ${n}`;
-    game.bannerTimer = 2.2;
-    if (isBoss) spawnBoss();
-    return isBoss;
-  }
-
-  function waveSpeedMul() {
-    return 1 + WAVES.speedPerWave * (game.wave - 1);
-  }
-
-  function spawnEnemy(type) {
-    const def = ENEMIES[type];
-    const hpBonus = type === 'tank' ? Math.floor((game.wave - 1) / 4) : 0;
-    const e = {
-      active: true,
-      type,
-      x: 40 + random() * (CANVAS.width - 80),
-      y: -30,
-      vx: 0,
-      vy: def.speed * waveSpeedMul(),
-      radius: def.radius,
-      hp: def.hp + hpBonus,
-      maxHp: def.hp + hpBonus,
-      score: def.score,
-      color: def.color,
-      shape: def.shape,
-      shootTimer: def.shootEvery > 0 ? 1 + random() * 1.5 : 0,
-      t: random() * TAU,
-      baseX: 0,
-      entered: false,
-    };
-    e.baseX = e.x;
-    game.enemies.push(e);
-    return e;
-  }
-
-  function spawnBoss() {
-    const def = ENEMIES.boss;
-    const hp = def.hp + game.wave * 4;
-    const boss = {
-      active: true, type: 'boss',
-      x: CANVAS.width / 2, y: -70, vx: 60, vy: 30,
-      radius: def.radius, hp, maxHp: hp,
-      score: def.score, color: def.color, shape: 'boss',
-      shootTimer: 1.5, t: 0, entered: false, baseX: CANVAS.width / 2,
-    };
-    game.enemies.push(boss);
-    game.boss = boss;
-    return boss;
-  }
-
-  function spawnBullet(x, y, vx, vy, enemy) {
-    game.bullets.push({ active: true, x, y, vx, vy, enemy, radius: enemy ? 5 : 4 });
-  }
-
-  function firePlayer() {
-    const p = game.player;
-    const angles = game.power.spread > 0 ? [-0.16, 0, 0.16] : [0];
-    for (const a of angles) {
-      const sp = PLAYER.bulletSpeed;
-      spawnBullet(p.x, p.y - 18, Math.sin(a) * sp, -Math.cos(a) * sp, false);
+// One frame of the run. `input` carries the steering and fire state the
+// main loop read this frame; `audio` may be null (headless staging).
+export function step(state, input, dt, audio) {
+  state.time += dt;
+  if (state.bombFlash > 0) state.bombFlash -= dt;
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 30);
+  for (const s of state.stars) {
+    s.y += s.speed * dt;
+    if (s.y > VIEW.height) {
+      s.y = -2;
+      s.x = state.rng() * VIEW.width;
     }
   }
 
-  function burst(x, y, color, n, speed) {
-    for (let i = 0; i < n; i++) {
-      const a = random() * TAU;
-      const s = speed * (0.3 + random() * 0.7);
-      game.particles.push({
-        x, y,
-        vx: Math.cos(a) * s, vy: Math.sin(a) * s,
-        life: 0.4 + random() * 0.5, max: 0.9,
-        color, size: 2 + random() * 3,
-      });
-    }
-  }
-
-  function dropPickup(x, y) {
-    if (random() > DROP_CHANCE) return;
-    const kinds = ['salvage', 'salvage', 'salvage', 'spread', 'rapid', 'shield', 'bomb', 'magnet'];
-    const kind = kinds[Math.floor(random() * kinds.length)];
-    game.pickups.push({ active: true, kind, x, y, vy: 70, t: 0, radius: 11 });
-  }
-
-  function addScore(base) {
-    game.score += base * game.mult;
-  }
-
-  function awardKill(e) {
-    game.kills += 1;
-    game.combo += 1;
-    game.comboTimer = COMBO.window;
-    game.mult = Math.min(COMBO.maxMult, 1 + Math.floor(game.combo / 4));
-    addScore(e.score);
-    burst(e.x, e.y, e.color, e.type === 'boss' ? 60 : 16, 220);
-    dropPickup(e.x, e.y);
-    if (e.type === 'boss') {
-      game.boss = null;
-      game.shake = 14;
-      game.flash = 0.5;
-      game.bombs = Math.min(5, game.bombs + 1);
-    }
-  }
-
-  // Damage the player through the one real hit path (collision or staging).
-  function hurtPlayer() {
-    const p = game.player;
-    if (p.invulnerable > 0 || game.phase !== PHASE_PLAY) return EVENT_HIT;
-    if (game.power.shield > 0) {
-      game.power.shield = 0;
-      p.invulnerable = 1.2;
-      burst(p.x, p.y, '#7dff8a', 24, 260);
-      game.shake = 6;
-      return EVENT_HIT;
-    }
-    game.lives -= 1;
-    game.combo = 0; game.mult = 1; game.comboTimer = 0;
-    game.power.spread = 0; game.power.rapid = 0; game.power.magnet = 0;
-    p.invulnerable = PLAYER.invulnerable;
-    game.shake = 12;
-    game.flash = 0.35;
-    burst(p.x, p.y, '#4de3ff', 30, 300);
-    if (game.lives <= 0) {
-      game.phase = PHASE_OVER;
-      game.finalScore = game.score;
-      if (game.score > game.best) game.best = game.score;
-      p.alive = false;
-      burst(p.x, p.y, '#4de3ff', 60, 380);
-      return EVENT_HIT | EVENT_OVER;
-    }
-    return EVENT_HIT;
-  }
-
-  function useBomb() {
-    if (game.bombs <= 0 || game.phase !== PHASE_PLAY) return 0;
-    game.bombs -= 1;
-    game.flash = 0.6;
-    game.shake = 16;
-    for (const e of game.enemies) {
-      if (!e.active || e.type === 'boss') continue;
-      e.hp = 0;
-    }
-    // The boss takes heavy damage instead of dying outright.
-    if (game.boss && game.boss.active) game.boss.hp -= 20;
-    for (const b of game.bullets) if (b.enemy) b.active = false;
-    burst(game.player.x, game.player.y, '#ffe14d', 50, 420);
-    return EVENT_BOMB;
-  }
-
-  function applyPower(kind) {
-    if (kind === 'bomb') {
-      game.bombs = Math.min(5, game.bombs + 1);
-    } else if (POWERUPS[kind]) {
-      game.power[kind] = POWERUPS[kind].dur;
-    }
-    game.powerMsg = POWERUPS[kind] ? POWERUPS[kind].label : 'SALVAGE';
-    game.powerMsgTimer = 1.6;
-  }
-
-  function stepPlay(dt, input) {
-    let events = 0;
-    const p = game.player;
-    game.time += dt;
-    game.elapsed += dt;
-    if (game.bannerTimer > 0) game.bannerTimer -= dt;
-    if (game.powerMsgTimer > 0) game.powerMsgTimer -= dt;
-    if (game.flash > 0) game.flash -= dt;
-    if (game.shake > 0) game.shake = Math.max(0, game.shake - dt * 30);
-    if (game.comboTimer > 0) {
-      game.comboTimer -= dt;
-      if (game.comboTimer <= 0) { game.combo = 0; game.mult = 1; }
-    }
-    for (const k of Object.keys(game.power)) {
-      if (game.power[k] > 0) game.power[k] -= dt;
-    }
-
-    // --- Ship movement: thrust + drag, clamped to the field. ---
-    const ax = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-    const ay = (input.down ? 1 : 0) - (input.up ? 1 : 0);
-    p.vx += ax * PLAYER.accel * dt;
-    p.vy += ay * PLAYER.accel * dt;
-    p.vx -= p.vx * PLAYER.drag * dt;
-    p.vy -= p.vy * PLAYER.drag * dt;
-    p.x = Math.min(FIELD.right, Math.max(FIELD.left, p.x + p.vx * dt));
-    p.y = Math.min(FIELD.bottom, Math.max(FIELD.top, p.y + p.vy * dt));
-    if (p.invulnerable > 0) p.invulnerable -= dt;
-
-    // --- Firing. ---
-    p.fireTimer -= dt;
-    if (input.fire && p.fireTimer <= 0) {
-      firePlayer();
-      p.fireTimer = game.power.rapid > 0 ? PLAYER.rapidInterval : PLAYER.fireInterval;
-    }
-    if (input.bombEdge) {
-      events |= useBomb();
-      input.consumeBomb();
-    }
-
-    // --- Spawning from the wave queue. ---
-    if (game.waveQueue.length > 0) {
-      game.spawnTimer -= dt;
-      if (game.spawnTimer <= 0) {
-        spawnEnemy(game.waveQueue.pop());
-        const interval = Math.max(
-          WAVES.minSpawnInterval,
-          WAVES.spawnInterval * Math.pow(WAVES.intervalScale, game.wave - 1),
-        );
-        game.spawnTimer = interval * (0.7 + random() * 0.6);
+  if (state.phase === 'title') {
+    for (const d of state.attract) {
+      d.y += d.speed * dt;
+      d.sway += dt;
+      d.x += Math.sin(d.sway) * 12 * dt;
+      if (d.y > VIEW.height + 40) {
+        d.y = -40;
+        d.x = range(state.rng, 60, VIEW.width - 60);
       }
     }
+    updateParticles(state, dt);
+    return;
+  }
+  if (state.phase !== 'playing' || state.paused) return;
 
-    // --- Enemies: move, weave, shoot, ram. ---
-    for (const e of game.enemies) {
-      if (!e.active) continue;
-      e.t += dt;
-      if (e.type === 'boss') {
-        if (!e.entered) {
-          e.y += e.vy * dt;
-          if (e.y >= 110) e.entered = true;
-        } else {
-          e.x += e.vx * dt;
-          if (e.x < 90 || e.x > CANVAS.width - 90) e.vx = -e.vx;
-          e.y = 110 + Math.sin(e.t * 0.8) * 24;
-        }
+  const ship = state.ship;
+
+  // --- combo clock ---
+  if (state.comboTimer > 0) {
+    state.comboTimer -= dt;
+    if (state.comboTimer <= 0) {
+      state.combo = 0;
+      state.mult = 1;
+    }
+  }
+
+  // --- power-up timers ---
+  for (const k of Object.keys(state.timers)) {
+    if (state.timers[k] > 0) state.timers[k] -= dt;
+  }
+  if (ship.invuln > 0) ship.invuln -= dt;
+
+  // --- steering ---
+  if (input && ship.alive) {
+    if (input.mouse) {
+      const dx = input.mx - ship.x;
+      const dy = input.my - ship.y;
+      ship.vx = Math.max(-SHIP.maxSpeed, Math.min(SHIP.maxSpeed, dx * 7));
+      ship.vy = Math.max(-SHIP.maxSpeed, Math.min(SHIP.maxSpeed, dy * 7));
+    } else {
+      ship.vx += input.mx * SHIP.accel * dt;
+      ship.vy += input.my * SHIP.accel * dt;
+      const damp = Math.exp(-SHIP.drag * dt);
+      ship.vx *= damp;
+      ship.vy *= damp;
+      const sp = Math.hypot(ship.vx, ship.vy);
+      if (sp > SHIP.maxSpeed) {
+        ship.vx = (ship.vx / sp) * SHIP.maxSpeed;
+        ship.vy = (ship.vy / sp) * SHIP.maxSpeed;
+      }
+    }
+    ship.x = Math.max(20, Math.min(VIEW.width - 20, ship.x + ship.vx * dt));
+    ship.y = Math.max(40, Math.min(VIEW.height - 24, ship.y + ship.vy * dt));
+  }
+
+  // --- firing ---
+  ship.fireTimer -= dt;
+  if (input && input.fire && ship.alive && ship.fireTimer <= 0) {
+    firePlayer(state, audio);
+    ship.fireTimer = state.timers.rapid > 0
+      ? SHIP.rapidFireInterval
+      : SHIP.fireInterval;
+  }
+
+  // --- wave flow ---
+  if (state.waveState === 'spawning') {
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) {
+      if (state.spawnQueue.length > 0) {
+        const next = state.spawnQueue.shift();
+        spawnDrone(state, next.kind, next.scale);
+        state.spawnTimer = 0.45;
       } else {
-        e.y += e.vy * dt;
-        if (e.type === 'dart') { e.x += Math.sin(e.t * 3) * 40 * dt; e.vy += 30 * dt; }
-        if (e.type === 'weaver') e.x = e.baseX + Math.sin(e.t * 2.2) * 90;
-        if (e.type === 'drone') e.x = e.baseX + Math.sin(e.t * 1.4) * 40;
-        if (e.y > CANVAS.height + 40) { e.active = false; continue; }
-      }
-      if (e.y > 0) e.entered = true;
-      const def = ENEMIES[e.type];
-      if (def.shootEvery > 0 && e.y > 0) {
-        e.shootTimer -= dt;
-        if (e.shootTimer <= 0) {
-          e.shootTimer = def.shootEvery * (0.8 + random() * 0.5);
-          if (e.type === 'boss') {
-            // Radial burst, then one aimed shot at the ship.
-            for (let i = 0; i < 8; i++) {
-              const a = (i / 8) * TAU + e.t;
-              spawnBullet(e.x, e.y + 20, Math.cos(a) * def.bulletSpeed, Math.sin(a) * def.bulletSpeed, true);
-            }
-            const dx = p.x - e.x;
-            const dy = p.y - e.y;
-            const d = Math.hypot(dx, dy) || 1;
-            spawnBullet(e.x, e.y + 20, (dx / d) * def.bulletSpeed * 1.3, (dy / d) * def.bulletSpeed * 1.3, true);
-          } else {
-            const dx = p.x - e.x;
-            const dy = p.y - e.y;
-            const d = Math.hypot(dx, dy) || 1;
-            spawnBullet(e.x, e.y + e.radius * 0.5, (dx / d) * def.bulletSpeed, (dy / d) * def.bulletSpeed, true);
-          }
-        }
-      }
-      // Ram the player.
-      if (p.alive && distSq(e.x, e.y, p.x, p.y) < (e.radius + p.radius) * (e.radius + p.radius)) {
-        if (e.type !== 'boss') e.active = false;
-        events |= hurtPlayer();
-        if (game.phase !== PHASE_PLAY) break;
+        state.waveState = 'fighting';
       }
     }
-
-    // --- Bullets: move, collide. ---
-    for (const b of game.bullets) {
-      if (!b.active) continue;
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      if (b.x < -20 || b.x > CANVAS.width + 20 || b.y < -20 || b.y > CANVAS.height + 20) {
-        b.active = false;
-        continue;
-      }
-      if (!b.enemy) {
-        for (const e of game.enemies) {
-          if (!e.active) continue;
-          if (distSq(b.x, b.y, e.x, e.y) < (e.radius + b.radius) * (e.radius + b.radius)) {
-            b.active = false;
-            e.hp -= 1;
-            burst(b.x, b.y, '#9df2ff', 4, 120);
-            if (e.hp <= 0) {
-              e.active = false;
-              awardKill(e);
-              events |= EVENT_KILL;
-            }
-            break;
-          }
-        }
-      } else if (p.alive && distSq(b.x, b.y, p.x, p.y) < (p.radius + b.radius - 2) * (p.radius + b.radius - 2)) {
-        b.active = false;
-        events |= hurtPlayer();
-        if (game.phase !== PHASE_PLAY) break;
-      }
+  } else if (state.waveState === 'fighting') {
+    if (state.enemies.length === 0 && !state.boss) {
+      state.waveState = 'clear';
+      state.clearTimer = 1.6;
+      state.waveBonus = SCORE.waveClear * state.wave;
+      state.score += state.waveBonus;
+      floater(state, VIEW.width / 2, VIEW.height / 2 - 40, `WAVE ${state.wave} CLEAR  +${state.waveBonus}`, '#ffd166');
+      if (audio) audio.waveClear();
     }
-
-    // --- Pickups: drift down, magnet pull, collect. ---
-    for (const pk of game.pickups) {
-      if (!pk.active) continue;
-      pk.t += dt;
-      if (game.power.magnet > 0) {
-        const dx = p.x - pk.x;
-        const dy = p.y - pk.y;
-        const d = Math.hypot(dx, dy) || 1;
-        if (d < 260) {
-          pk.x += (dx / d) * 320 * dt;
-          pk.y += (dy / d) * 320 * dt;
-        } else {
-          pk.y += pk.vy * dt;
-        }
-      } else {
-        pk.y += pk.vy * dt;
-      }
-      pk.x += Math.sin(pk.t * 3) * 12 * dt;
-      if (pk.y > CANVAS.height + 20) { pk.active = false; continue; }
-      if (p.alive && distSq(pk.x, pk.y, p.x, p.y) < (pk.radius + p.radius) * (pk.radius + p.radius)) {
-        pk.active = false;
-        if (pk.kind === 'salvage') {
-          addScore(COMBO.salvage);
-          events |= EVENT_COIN;
-          burst(pk.x, pk.y, '#4de3ff', 8, 140);
-        } else {
-          applyPower(pk.kind);
-          events |= EVENT_POWER;
-          burst(pk.x, pk.y, POWERUPS[pk.kind].color, 14, 180);
-        }
-      }
+  } else if (state.waveState === 'clear') {
+    state.clearTimer -= dt;
+    if (state.clearTimer <= 0) {
+      state.waveState = 'intermission';
+      state.clearTimer = 1.0;
     }
-
-    // --- Particles and dead-entity cleanup. ---
-    for (const pt of game.particles) {
-      pt.life -= dt;
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
-      pt.vx *= 1 - 2 * dt;
-      pt.vy *= 1 - 2 * dt;
-    }
-    game.particles = game.particles.filter((pt) => pt.life > 0);
-    game.enemies = game.enemies.filter((e) => e.active);
-    game.bullets = game.bullets.filter((b) => b.active);
-    game.pickups = game.pickups.filter((pk) => pk.active);
-
-    // --- Wave clear: bonus, then a breather before the next wave. ---
-    if (game.waveQueue.length === 0 && game.enemies.length === 0 && game.phase === PHASE_PLAY) {
-      const bonus = COMBO.waveBonus * game.wave;
-      game.score += bonus;
-      game.phase = PHASE_WAVE_CLEAR;
-      game.waveTimer = 2.6;
-      game.banner = `WAVE ${game.wave} CLEAR  +${bonus}`;
-      game.bannerTimer = 2.6;
-      events |= EVENT_WAVE;
-    }
-    return events;
+  } else if (state.waveState === 'intermission') {
+    state.clearTimer -= dt;
+    if (state.clearTimer <= 0) nextWave(state);
   }
 
-  function step(dt, input) {
-    // The starfield always scrolls — faster in play, slower on menus.
-    for (const s of stars) {
-      s.y += s.v * dt * (game.phase === PHASE_PLAY ? 1.6 : 0.6);
-      if (s.y > CANVAS.height) {
-        s.y = -2;
-        s.x = random() * CANVAS.width;
+  // --- drones ---
+  for (const e of state.enemies) {
+    e.t += dt;
+    e.sway += e.swaySpeed * dt;
+    if (e.kind === 'mite') {
+      e.y += e.speed * dt;
+      e.x += Math.sin(e.sway) * 34 * dt;
+      // Mites lean toward the ship: an idle ship gets rammed.
+      e.x += Math.sign(ship.x - e.x) * 26 * dt;
+    } else if (e.kind === 'weaver') {
+      e.y += e.speed * 0.7 * dt;
+      e.x += Math.sin(e.sway) * 150 * dt;
+    } else if (e.kind === 'gunner') {
+      if (e.y < e.hoverY) e.y += e.speed * dt;
+      else e.x += Math.sin(e.sway) * 55 * dt;
+      e.fireTimer -= dt;
+      if (e.fireTimer <= 0 && e.y > 0 && ship.alive) {
+        enemyShoot(state, e);
+        e.fireTimer = e.fireEvery;
+      }
+    } else if (e.kind === 'brute') {
+      if (e.y < e.hoverY + 60) e.y += e.speed * dt;
+      else e.x += Math.sin(e.sway * 0.6) * 30 * dt;
+      e.fireTimer -= dt;
+      if (e.fireTimer <= 0 && e.y > 0 && ship.alive) {
+        enemyShoot(state, e);
+        e.fireTimer = e.fireEvery;
       }
     }
-    if (game.phase === PHASE_PLAY) return stepPlay(dt, input);
-    if (game.phase === PHASE_WAVE_CLEAR) {
-      game.waveTimer -= dt;
-      if (game.bannerTimer > 0) game.bannerTimer -= dt;
-      for (const pt of game.particles) {
-        pt.life -= dt;
-        pt.x += pt.vx * dt;
-        pt.y += pt.vy * dt;
-      }
-      game.particles = game.particles.filter((pt) => pt.life > 0);
-      if (game.waveTimer <= 0) {
-        game.phase = PHASE_PLAY;
-        if (startWave(game.wave + 1)) return EVENT_BOSS;
-      }
-      return 0;
+    // A drone that slips past the bottom circles back to the top: the
+    // pressure never lets up, and the wave only ends when all are down.
+    if (e.y > VIEW.height + 50) {
+      e.y = -40;
+      e.x = range(state.rng, 50, VIEW.width - 50);
     }
-    return 0;
+    e.x = Math.max(20, Math.min(VIEW.width - 20, e.x));
   }
 
-  reset();
-  return { game, stars, reset, startRun, startWave, step, hurtPlayer, useBomb };
+  // --- boss ---
+  const boss = state.boss;
+  if (boss) {
+    boss.t += dt;
+    if (!boss.entered) {
+      boss.y += 130 * dt;
+      if (boss.y >= 170) {
+        boss.y = 170;
+        boss.entered = true;
+        if (audio) audio.bossWarn();
+      }
+    } else {
+      boss.x = VIEW.width / 2 + Math.sin(boss.t * 0.55) * 380;
+      boss.y = 170 + Math.sin(boss.t * 1.15) * 55;
+      boss.ringTimer -= dt;
+      if (boss.ringTimer <= 0) {
+        bossRing(state);
+        boss.ringTimer = BOSS.ringInterval;
+      }
+      boss.summonTimer -= dt;
+      if (boss.summonTimer <= 0) {
+        boss.summonTimer = BOSS.summonInterval;
+        if (state.enemies.length < 4) {
+          spawnDrone(state, 'mite', waveScaling(state.wave));
+          spawnDrone(state, 'mite', waveScaling(state.wave));
+        }
+      }
+    }
+  }
+
+  // --- player bullets ---
+  for (const b of state.bullets) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+  state.bullets = state.bullets.filter(
+    (b) => b.y > -20 && b.y < VIEW.height + 20 && b.x > -20 && b.x < VIEW.width + 20,
+  );
+
+  // --- enemy bullets ---
+  for (const b of state.enemyBullets) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+  state.enemyBullets = state.enemyBullets.filter(
+    (b) => b.y > -30 && b.y < VIEW.height + 30 && b.x > -30 && b.x < VIEW.width + 30,
+  );
+
+  // --- bullet vs drone / boss ---
+  for (const b of state.bullets) {
+    let spent = false;
+    for (let i = state.enemies.length - 1; i >= 0; i--) {
+      const e = state.enemies[i];
+      const rr = e.r + b.r;
+      if (dist2(b.x, b.y, e.x, e.y) < rr * rr) {
+        e.hp -= b.dmg;
+        burst(state, b.x, b.y, e.glow, 3, 140);
+        spent = true;
+        if (e.hp <= 0) {
+          killDrone(state, e, audio);
+          state.enemies.splice(i, 1);
+        }
+        break;
+      }
+    }
+    if (spent) {
+      b.dead = true;
+      continue;
+    }
+    if (state.boss && state.boss.entered) {
+      const bossNow = state.boss;
+      const rr = bossNow.r + b.r;
+      if (dist2(b.x, b.y, bossNow.x, bossNow.y) < rr * rr) {
+        bossNow.hp -= b.dmg;
+        burst(state, b.x, b.y, BOSS.glow, 3, 160);
+        b.dead = true;
+        if (bossNow.hp <= 0) killBoss(state, audio);
+      }
+    }
+  }
+  state.bullets = state.bullets.filter((b) => !b.dead);
+
+  // Bomb damage can finish drones off between frames.
+  for (let i = state.enemies.length - 1; i >= 0; i--) {
+    if (state.enemies[i].hp <= 0) {
+      killDrone(state, state.enemies[i], audio);
+      state.enemies.splice(i, 1);
+    }
+  }
+  if (boss && boss.hp <= 0) killBoss(state, audio);
+
+  // --- salvage and power-ups ---
+  const magnetOn = state.timers.magnet > 0;
+  for (const p of state.pickups) {
+    if (magnetOn || (p.kind === 'gem' && dist2(p.x, p.y, ship.x, ship.y) < 100 * 100)) {
+      const dx = ship.x - p.x;
+      const dy = ship.y - p.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const pull = magnetOn ? 620 : 260;
+      p.vx += (dx / d) * pull * dt;
+      p.vy += (dy / d) * pull * dt;
+    } else {
+      p.vy += 26 * dt;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  state.pickups = state.pickups.filter((p) => p.y < VIEW.height + 30);
+  if (ship.alive) {
+    for (let i = state.pickups.length - 1; i >= 0; i--) {
+      const p = state.pickups[i];
+      const rr = p.r + 24;
+      if (dist2(p.x, p.y, ship.x, ship.y) < rr * rr) {
+        if (p.kind === 'gem') {
+          addScore(state, GEM_SCORE, p.x, p.y);
+          if (audio) audio.gem();
+        } else {
+          applyPowerup(state, p.power);
+          floater(state, ship.x, ship.y - 34, powerLabel(p.power), '#ffd166');
+          if (audio) audio.powerup();
+        }
+        state.pickups.splice(i, 1);
+      }
+    }
+  }
+
+  // --- collisions with the ship ---
+  if (ship.alive && ship.invuln <= 0) {
+    for (let i = state.enemies.length - 1; i >= 0; i--) {
+      const e = state.enemies[i];
+      const rr = e.r + SHIP.radius - 4;
+      if (dist2(e.x, e.y, ship.x, ship.y) < rr * rr) {
+        e.hp -= 3;
+        if (e.hp <= 0) {
+          killDrone(state, e, audio);
+          state.enemies.splice(i, 1);
+        }
+        hurtPlayer(state, audio);
+        break;
+      }
+    }
+    if (ship.alive) {
+      for (let i = state.enemyBullets.length - 1; i >= 0; i--) {
+        const b = state.enemyBullets[i];
+        const rr = b.r + SHIP.radius - 4;
+        if (dist2(b.x, b.y, ship.x, ship.y) < rr * rr) {
+          state.enemyBullets.splice(i, 1);
+          hurtPlayer(state, audio);
+          break;
+        }
+      }
+    }
+    if (state.boss && state.boss.entered && ship.alive) {
+      const rr = state.boss.r + SHIP.radius - 6;
+      if (dist2(state.boss.x, state.boss.y, ship.x, ship.y) < rr * rr) {
+        hurtPlayer(state, audio);
+      }
+    }
+  }
+
+  updateParticles(state, dt);
+  if (audio) audio.music(dt, state.phase === 'playing' && !state.paused);
+}
+
+function updateParticles(state, dt) {
+  for (const p of state.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.kind === 'spark') {
+      p.vx *= Math.exp(-2.2 * dt);
+      p.vy *= Math.exp(-2.2 * dt);
+    }
+  }
+  state.particles = state.particles.filter((p) => p.life > 0);
+}
+
+export function powerLabel(power) {
+  switch (power) {
+    case 'triple': return 'TRIPLE SHOT';
+    case 'rapid': return 'RAPID FIRE';
+    case 'shield': return 'SHIELD';
+    case 'magnet': return 'MAGNET';
+    case 'bomb': return '+1 BOMB';
+    default: return power.toUpperCase();
+  }
 }

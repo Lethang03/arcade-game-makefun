@@ -1,106 +1,109 @@
-// Input: the live keyboard/mouse state, a scripted stand-in the autopilot
-// drives, and the autopilot itself. The world reads one plain object per
-// frame — move axes, fire held, a bomb edge, mouse position/click.
-export function liveInput() {
+// Keyboard + mouse, in one place. The game reads this each frame; the
+// screenshot staging drives it with scripted input instead of the real
+// keys, so both paths steer the same ship.
+
+export function createInput(canvas) {
   const keys = new Set();
   const state = {
     keys,
-    mouseX: 0,
-    mouseY: 0,
-    mouseClicked: false,
-    _bombEdge: false,
-    get left() { return keys.has('ArrowLeft') || keys.has('KeyA'); },
-    get right() { return keys.has('ArrowRight') || keys.has('KeyD'); },
-    get up() { return keys.has('ArrowUp') || keys.has('KeyW'); },
-    get down() { return keys.has('ArrowDown') || keys.has('KeyS'); },
-    get fire() { return keys.has('Space') || keys.has('KeyZ') || keys.has('KeyJ'); },
-    get bombEdge() { return state._bombEdge; },
-    consumeBomb() { state._bombEdge = false; },
+    // True while the fire button is held (Space, Z, or mouse button).
+    firing: false,
+    // The mouse position in playfield coordinates, or null before the
+    // mouse has moved. Steering toward it is the mouse control scheme.
+    mouse: null,
+    mouseDown: false,
+    // Edge-triggered actions: consumed by main.js once per press.
+    pressed: new Set(),
+    // Scripted input (the autopilot) overrides the real keys when set.
+    script: null,
   };
-  function onKey(e, down) {
-    if (e.code === 'ArrowLeft' || e.code === 'ArrowRight' || e.code === 'ArrowUp'
-      || e.code === 'ArrowDown' || e.code === 'Space') e.preventDefault();
-    if (down) {
-      if (e.code === 'KeyX' || e.code === 'KeyK') state._bombEdge = true;
-      keys.add(e.code);
-    } else {
-      keys.delete(e.code);
+
+  const codeOf = (e) => e.code;
+
+  function down(e) {
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+      e.preventDefault();
     }
+    if (!e.repeat) state.pressed.add(e.code);
+    keys.add(e.code);
+    if (e.code === 'Space' || e.code === 'KeyZ') state.firing = true;
   }
-  window.addEventListener('keydown', (e) => onKey(e, true));
-  window.addEventListener('keyup', (e) => onKey(e, false));
-  window.addEventListener('blur', () => keys.clear());
+  function up(e) {
+    keys.delete(e.code);
+    if (e.code === 'Space' || e.code === 'KeyZ') state.firing = false;
+  }
+
+  function mousePos(e) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = 1280 / rect.width;
+    const scaleY = 800 / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  }
+
+  window.addEventListener('keydown', down);
+  window.addEventListener('keyup', up);
+  window.addEventListener('blur', () => {
+    keys.clear();
+    state.firing = false;
+    state.mouseDown = false;
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    state.mouse = mousePos(e);
+  });
+  canvas.addEventListener('mousedown', (e) => {
+    state.mouse = mousePos(e);
+    state.mouseDown = true;
+    state.firing = true;
+  });
+  window.addEventListener('mouseup', () => {
+    state.mouseDown = false;
+    if (!keys.has('Space') && !keys.has('KeyZ')) state.firing = false;
+  });
+  // Losing the window mid-click must not leave the ship firing forever.
+  canvas.addEventListener('mouseleave', () => {
+    state.mouseDown = false;
+  });
+
   return state;
 }
 
-// A scripted input the autopilot (and screenshot staging) writes directly.
-export function scriptedInput() {
-  return {
-    left: false, right: false, up: false, down: false, fire: false,
-    mouseX: 0, mouseY: 0, mouseClicked: false,
-    _bombEdge: false,
-    get bombEdge() { return this._bombEdge; },
-    consumeBomb() { this._bombEdge = false; },
-    reset() {
-      this.left = this.right = this.up = this.down = this.fire = false;
-      this.mouseClicked = false;
-      this._bombEdge = false;
-    },
-  };
+// The frame's steering: -1/0/1 on each axis from keys, or a vector toward
+// the mouse when the mouse moved recently and no movement key is held.
+export function steering(input) {
+  if (input.script) return input.script;
+  const k = input.keys;
+  let x = 0;
+  let y = 0;
+  if (k.has('KeyA') || k.has('ArrowLeft')) x -= 1;
+  if (k.has('KeyD') || k.has('ArrowRight')) x += 1;
+  if (k.has('KeyW') || k.has('ArrowUp')) y -= 1;
+  if (k.has('KeyS') || k.has('ArrowDown')) y += 1;
+  if (x === 0 && y === 0 && input.mouse) {
+    // Mouse steering: the ship chases the cursor, no keys needed.
+    return { mx: input.mouse.x, my: input.mouse.y, mouse: true };
+  }
+  return { mx: x, my: y, mouse: false };
 }
 
-function nearest(list, px, py, pred) {
-  let best = null;
-  let bestD = Infinity;
-  for (const item of list) {
-    if (pred && !pred(item)) continue;
-    const d = Math.hypot(item.x - px, item.y - py);
-    if (d < bestD) { bestD = d; best = item; }
-  }
-  return { item: best, dist: bestD };
+// True when the fire button is held this frame.
+export function firing(input) {
+  if (input.script) return input.script.fire;
+  return input.firing;
 }
 
-/**
- * Autopilot: chases the nearest drone's x, hovers mid-field, strafes away
- * from the closest incoming bullet and from any drone about to ram us.
- * `skill` 0..1 scales the play: 0 stands still and never fires (used for
- * the game-over screenshot, where the drones must win).
- */
-export function autopilot(game, input, skill) {
-  input.reset();
-  if (skill <= 0) return;
-  const p = game.player;
-
-  // 1. Dodge the nearest enemy bullet that is close enough to matter.
-  const bullet = nearest(game.bullets, p.x, p.y, (b) => b.enemy && b.active);
-  if (bullet.item && bullet.dist < 150) {
-    input.left = bullet.item.x >= p.x;
-    input.right = bullet.item.x < p.x;
-    if (bullet.item.y > p.y - 60) input.up = true;
-  } else {
-    // 2. Otherwise line up under the nearest enemy and hold mid-field.
-    const foe = nearest(game.enemies, p.x, p.y, (e) => e.active);
-    if (foe.item) {
-      input.left = foe.item.x < p.x - 12;
-      input.right = foe.item.x > p.x + 12;
-    }
-    input.up = p.y > 470;
-    input.down = p.y < 380;
+// Was this code pressed since the last frame? Clears the flag.
+export function wasPressed(input, code) {
+  if (input.pressed.has(code)) {
+    input.pressed.delete(code);
+    return true;
   }
-  input.fire = true;
+  return false;
+}
 
-  // 3. A drone closing in to ram: strafe away from it.
-  const close = nearest(game.enemies, p.x, p.y, (e) => e.active);
-  if (close.item && close.dist < 110) {
-    input.left = close.item.x >= p.x;
-    input.right = close.item.x < p.x;
-    input.up = close.item.y >= p.y;
-    input.down = close.item.y < p.y;
-    if (close.item.y > p.y - 40 && close.item.y < p.y + 40) input.up = p.y > 300;
-  }
-
-  // 4. Crowded field? Spend a bomb.
-  if (game.bombs > 0 && game.enemies.filter((e) => e.active).length > 14) {
-    input._bombEdge = true;
-  }
+// Clear every edge-triggered press (used when changing screens).
+export function clearPressed(input) {
+  input.pressed.clear();
 }
